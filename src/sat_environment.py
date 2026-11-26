@@ -145,7 +145,7 @@ class SatEnvironment(BaseEnvironment):
         self.observation_space = Box(
             low=self.min_lat_lon,
             high=self.max_lat_lon,
-            shape=(10,),
+            shape=(13,),
             dtype=np.float32
         )
 
@@ -164,7 +164,8 @@ class SatEnvironment(BaseEnvironment):
             self.lat1, self.lon1,
             self.lat2, self.lon2,
             self.lat3, self.lon3,
-            self.end_lat, self.end_lon
+            self.end_lat, self.end_lon,
+            self.q0, self.q1, self.q2
         ])
 
         info = {
@@ -213,6 +214,10 @@ class SatEnvironment(BaseEnvironment):
         self.lon3 = -190.0
         self.end_lat = -190.0
         self.end_lon = -190.0
+        # Aggiunta degli indicatori di congestione per le 3 code verso i vicini candidati
+        self.q0 = 0.0
+        self.q1 = 0.0
+        self.q2 = 0.0
 
         
         

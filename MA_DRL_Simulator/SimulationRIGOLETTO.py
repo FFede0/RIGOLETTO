@@ -100,7 +100,7 @@ USE_RIGOLETTO_CONTROL = True
 RIGOLETTO_MAX_STEPS = 30
 
 # Configurazione custom --- genera n pacchetti per un determinato lasso di tempo, poi aspetta che giungano a destinazione (o in timeout)
-CUSTOM_MODE = False
+CUSTOM_MODE = True
 
 #Flag per il monitoraggio delle metriche del routing originale e per l'eventuale salvataggio in csv della timeline
 EVAL_ROUTING_METRICS = True
@@ -108,12 +108,11 @@ EVAL_QUEUE_SAMPLE_INTERVAL = 0.01
 EVAL_DDQN_TIMELINE = True
 EVAL_DDQN_RECONSTRUCT_TERMINAL = True
 
-CUSTOM_MAX_BLOCKS = 150
-CUSTOM_GENERATION_WINDOW = 10
-CUSTOM_PACKET_TIMEOUT = 60
-CUSTOM_MAX_SIMULATION_TIME = 150
-
-CUSTOM_LOG = "custom_simulation.jsonl" #salvataggio periodico delle azioni loggate durante il routing
+CUSTOM_MAX_BLOCKS = 100_000
+CUSTOM_GENERATION_WINDOW = 10.0
+CUSTOM_PACKET_TIMEOUT = 0.5
+CUSTOM_MAX_SIMULATION_TIME = 12.0
+CUSTOM_LOG = "rigoletto_13d_penalty_resume905_target5000.jsonl" #salvataggio periodico delle azioni loggate durante il routing
 
 
 RIGOLETTO_DIRECT_DESTINATION_TEST = True #equivalente di noPingPong ma per rigoletto
@@ -121,6 +120,8 @@ RIGOLETTO_RECORD_TRANSITIONS = True #registrazione transizioni per training
 RIGOLETTO_RANDOM_COLLECTION = True #abilito l'inizializzazione con random policy
 RIGOLETTO_ONLINE_TRAINING = True
 RIGOLETTO_RESUME_DQN = True
+RIGOLETTO_QUEUE_WEIGHT = 0.05
+RIGOLETTO_TARGET_UPDATES = 5000
 
 RIGOLETTO_CHECKPOINT_VERSION = "5000"
 
@@ -134,7 +135,7 @@ RIGOLETTO_CHECKPOINT_PATH = os.path.join(
 
 #importazione specifice RIGOLETTO
 RIGOLETTO_ROOT = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "RIGOLETTO_original")
+    os.path.join(os.path.dirname(__file__), "..")
 )
 
 sys.path.insert(0, RIGOLETTO_ROOT)
@@ -152,21 +153,32 @@ if USE_RIGOLETTO_CONTROL and RIGOLETTO_RANDOM_COLLECTION:
 
     if RIGOLETTO_ONLINE_TRAINING:
         rigoletto_online_trainer.enable_online_training(
-            base_url="http://127.0.0.1:8001",
+            base_url="http://127.0.0.1:8003",
             batch_size=128,
             train_every=128,
             target_update_every=500
         )
+        rigoletto_online_trainer.next_training_at = 4096
         if RIGOLETTO_RESUME_DQN:
-            rigoletto_online_trainer.mode = 'dqn'
-            rigoletto_online_trainer.train_calls = 2849
+            progress_path = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "Results",
+                "online_checkpoints",
+                "progress_000905.json",
+            )
+            with open(progress_path, encoding="utf-8") as f:
+                progress = json.load(f)
+
+            rigoletto_online_trainer.mode = "dqn"
+            rigoletto_online_trainer.train_calls = int(progress["train_calls"])
+        rigoletto_online_trainer.max_train_calls = RIGOLETTO_TARGET_UPDATES
 
 
     elif RIGOLETTO_RESUME_DQN:
         from rigoletto_rl4cc_client import RigolettoRL4CCClient
 
         rigoletto_online_trainer.client = RigolettoRL4CCClient(
-            base_url="http://127.0.0.1:8001"
+            base_url="http://127.0.0.1:8003"
         )
         rigoletto_online_trainer.mode = "dqn"
         print("RIGOLETTO: valutazione DQN senza training", flush=True)
@@ -238,14 +250,14 @@ min_rate= 10e3  # Minimum rate in kbps
 
 # Uplink Parameters
 balancedFlow=  True         # if set to true all the generated traffic at each GT is equal
-totalFlow   = 1300000000 # Total average flow per GT when the balanced traffc option is enabled. Malaga has 3*, LA has 3*, Nuuk/500
+totalFlow   =13_000_000_000 # Total average flow per GT when the balanced traffc option is enabled. Malaga has 3*, LA has 3*, Nuuk/500
 avUserLoad  = 8593 * 8      # average traffic usage per second in bits
 
 # Block
 BLOCK_SIZE   = 64800
 
 # Movement and structure
-movementTime = 3 # Every movementTime seconds, the satellites positions are updated and the graph is built again
+movementTime = 1000 # Every movementTime seconds, the satellites positions are updated and the graph is built again
 #                         # If do not want the constellation to move, set this parameter to a bigger number than the simulation time
 # ndeltas     = 5805.44/20#1 Movement speedup factor. This number will multiply deltaT. If bigger, will make the rotation distance bigger
 saveISLs    = True     # save ISLs map
@@ -341,9 +353,9 @@ if __name__ == '__main__':
     # nnpath          = f'./pre_trained_NNs/qNetwork_8GTs.h5'
     outputPath      = './Results/{}_{}s_[{}]_Del_[{}]_w1_[{}]_w2_{}_GTs/'.format(pathing, float(pd.read_csv("inputRL.csv")['Test length'][0]), ArriveReward, w1, w2, GTs)
     if RIGOLETTO_ONLINE_TRAINING:
-        outputPath = outputPath.rstrip('/') + '_train_resume2849/'
+        outputPath = outputPath.rstrip('/') + '_rigoletto_13d_penalty_resume905_target5000/'
     elif RIGOLETTO_RESUME_DQN:
-        outputPath = outputPath.rstrip('/') + '_eval5700_lowtraffic50/'
+        outputPath = outputPath.rstrip('/') + '_rigoletto_13d_penalty_greedy_ckpt4015_13gbps/'
 
     populationMap   = 'Population Map/gpw_v4_population_count_rev11_2020_15_min.tif'
 
@@ -435,22 +447,40 @@ def custom_finalize(block, status, reason=None):
 # Gestisce il timeout individuale di un DataBlock: attende fino al raggiungimento del tempo massimo consentito dalla sua creazione e, se il blocco non è ancora terminato,lo classifica come PACKET_TIMEOUT.
 def custom_watchdog(block):
     env = block.source.env
-
     remaining_time = max(
         0.0,
-        block.creationTime
-        + CUSTOM_PACKET_TIMEOUT
-        - env.now
+        block.timeAtFull + CUSTOM_PACKET_TIMEOUT - env.now,
     )
-
     yield env.timeout(remaining_time)
 
-    if not custom_is_terminal(block):
-        custom_finalize(
-            block,
-            "PACKET_TIMEOUT",
-            "TIME_SINCE_CREATION"
-        )
+    if custom_finalize(block, "PACKET_TIMEOUT", "DEADLINE_FROM_FULL"):
+        record_rigoletto_packet_deadline(block)
+
+# Registra il fallimento per timeout nella transizione
+def record_rigoletto_packet_deadline(block):
+    pending = block.rigoletto_pending_transition
+    block.rigoletto_pending_transition = None
+
+    if not RIGOLETTO_ONLINE_TRAINING or rigoletto_online_trainer is None:
+        return
+
+    if pending is None:
+        rigoletto_online_trainer.nstep_buffer.discard_open_episode(block.ID)
+        return
+
+    rigoletto_online_trainer.record_transition(
+        block_id=pending["block_id"],
+        state=pending["state"],
+        action=pending["action"],
+        reward=-1.0,
+        # Il salto è scaduto senza produrre uno stato di arrivo.
+        next_state=pending["state"],
+        terminated=True,
+        truncated=False,
+        timeout=True,
+        selected_queue_score=pending["selected_queue_score"],
+        reward_original=pending["reward"],
+    )
 
 
 def pop_send_buffer_head(send_buffer, env):
@@ -1682,6 +1712,7 @@ class Satellite:
         # Verifica che il pacchetto sia arrivato esattamente senza errori
         agent = getattr(block, "rigoletto_original_env", None)
 
+        #verifica coerenza tra posizione logica e fisica
         if USE_RIGOLETTO_CONTROL and agent is not None:
             expected_sat = self.orbPlane.earth.rigoletto_original_id_map[
                 self.ID
@@ -1712,7 +1743,26 @@ class Satellite:
             pass
 
         block.checkPoints.append(self.env.now)
+        pending = block.rigoletto_pending_transition
+        if pending is not None:
+            update_rigoletto_queue_features(agent, self, self.orbPlane.earth)
+            next_observation, _ = agent.observation()
+            reward_original = pending["reward"]
+            queue_penalty = RIGOLETTO_QUEUE_WEIGHT * pending["selected_queue_score"] / queueVals
 
+            rigoletto_online_trainer.record_transition(
+                block_id=pending["block_id"],
+                state=pending["state"],
+                action=pending["action"],
+                reward=reward_original - queue_penalty,
+                next_state=np.asarray(next_observation, dtype=np.float32),
+                terminated=pending["terminated"],
+                truncated=pending["truncated"],
+                selected_queue_score=pending["selected_queue_score"],
+                reward_original=reward_original,
+                queue_penalty=queue_penalty,
+            )
+            block.rigoletto_pending_transition = None
         log_ddqn_timeline(
             self.orbPlane.earth,
             block,
@@ -1928,7 +1978,14 @@ class Satellite:
                 # ANCHOR save the queue length that the block found at its next hop
                 self.orbPlane.earth.queues.append(len(sendBuffer[1]))
                 block.queue.append(len(sendBuffer[1]))
-
+                pending = block.rigoletto_pending_transition
+                if pending is not None:
+                    pending.update(
+                        source_sat=self.ID,
+                        next_sat=ID,
+                        queue_length=len(sendBuffer[1]),
+                        enqueued_at=self.env.now,
+                    )
                 # add block to buffer
                 if not sendBuffer[0][0].triggered:
                     sendBuffer[0][0].succeed()
@@ -1944,12 +2001,13 @@ class Satellite:
                         self.ID, path[index + 1][0]))
 
 #------------------------PUNTO DI CONTATTO TRA RIGOLETTO E IL SIMULATORE--------------------------
+
     def choose_next_hop(
-        self,
-        block,
-        g,
-        earth,
-        prevSat=None,
+        self,  #satellite attuale
+        block,  #ID DataBlock
+        g,  #Grafo
+        earth,  #Rete satellitare utilizzata
+        prevSat=None,  #Sat precedente
         count_rigoletto_step=True
     ):        
 
@@ -1963,8 +2021,9 @@ class Satellite:
 
         """
 
-
-
+        """
+        Regola NoPingPong
+        """
         if self.linkedGT and block.destination.ID == self.linkedGT.ID:
 
             log_ddqn_timeline(
@@ -1981,7 +2040,7 @@ class Satellite:
 
         if USE_RIGOLETTO_CONTROL:
 
-            if not count_rigoletto_step:
+            if not count_rigoletto_step:  #Spostamento dei satelliti ancora da implementare
                 raise RuntimeError(
                     "Ricalcolo dinamico RIGOLETTO non ancora integrato"
                 )
@@ -1992,20 +2051,15 @@ class Satellite:
                 "rigoletto_original_env",
                 None
             )
-
+            #Creazione dell'ambiente se non è ancora stato assegnato
             if agent is None:
-
                 destination_sat = block.destination.linkedSat[1]
-
-                if destination_sat is None:
-                    raise RuntimeError(
-                        "Gateway destinazione senza satellite"
-                    )
 
                 agent = copy.copy(
                     earth.rigoletto_original_template
                 )
 
+                #Inizializza un nuovo episodio
                 agent.reset(
                     options={
                         "topology": (
@@ -2022,7 +2076,7 @@ class Satellite:
 
                 block.rigoletto_original_env = agent
 
-            # Verifica che lo stato logico e quello fisico siano sincronizzati.
+            # Verifica che lo stato logico e quello fisico siano sincronizzati. (utile soprattutto quando implementeremo lo spostamento dei satelliti)
             expected_id = earth.rigoletto_original_id_map[
                 self.ID
             ]
@@ -2035,14 +2089,22 @@ class Satellite:
                     f"blocco={block.ID}"
                 )
 
+            #Prendo le info sulle code del satellite
+            update_rigoletto_queue_features(
+                agent,
+                self,
+                earth
+            )
+
             observation, info = agent.observation()
 
+            #conversione dell'osservazione per la rete neurale
             observation = np.asarray(
                 validate_state(observation),
                 dtype=np.float32
             )
-            slots = observation[2:8].reshape(3, 2)
 
+            slots = observation[2:8].reshape(3, 2)
             if np.all(slots < -189.0):
                 log_ddqn_timeline(
                     earth,
@@ -2082,10 +2144,11 @@ class Satellite:
                 )
 
             policy_action = int(action)
+
             # Conserva lo stato precedente per rilevare azioni non valide.
             previous_id = agent.current_sat
 
-            # Regola generale di consegna diretta della baseline validata.
+            # Regola generale di consegna diretta della baseline validata (noPingPong).
             if RIGOLETTO_DIRECT_DESTINATION_TEST and not RIGOLETTO_RANDOM_COLLECTION:
                 candidate_coords = [
                     (agent.lat1, agent.lon1),
@@ -2108,7 +2171,9 @@ class Satellite:
                     if RIGOLETTO_ONLINE_TRAINING
                     else 5700
                 )
+                #aggiornamento del curriculum per modificare l'ambiente durante la fase d'apprendimento
                 agent.update_online_curriculum(curriculum_updates)
+
             # La reward viene calcolata dentro agent.step()
             # anche durante la valutazione senza training.
             next_obs, reward, terminated, truncated, info = (
@@ -2116,17 +2181,23 @@ class Satellite:
             )
 
             if RIGOLETTO_RANDOM_COLLECTION:
-                rigoletto_online_trainer.record_transition(
-                    block_id=block.ID,
-                    state=observation,
-                    action=int(action),
-                    reward=float(reward),
-                    next_state=next_obs,
-                    terminated=bool(terminated),
-                    truncated=bool(truncated)
-                )
+                transition = {
+                    "block_id": block.ID,
+                    "state": observation,
+                    "action": int(action),
+                    "reward": float(reward),
+                    "terminated": bool(terminated),
+                    "truncated": bool(truncated),
+                }
 
-            # Registrazione delle transizioni RIGOLETTO per RL4CC.
+                if agent.current_sat == previous_id or (truncated and not terminated):
+                    rigoletto_online_trainer.record_transition(
+                        **transition,
+                        next_state=next_obs,
+                    )
+                else:
+                    transition["selected_queue_score"] = float(observation[10 + int(action)])
+                    block.rigoletto_pending_transition = transition            # Registrazione delle transizioni RIGOLETTO per RL4CC.
             if RIGOLETTO_RECORD_TRANSITIONS and not RIGOLETTO_RANDOM_COLLECTION:
                 import json
                 from pathlib import Path
@@ -2151,7 +2222,7 @@ class Satellite:
                 output = (
                     Path(__file__).resolve().parent
                     / "Results"
-                    / "rigoletto_transitions_10d.jsonl"
+                    / "rigoletto_transitions_13d.jsonl"
                 )
                 output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -2313,7 +2384,13 @@ class Satellite:
                 # ANCHOR KPI: queueLatency at sat
 
                 sendBuffer[1][0].checkPointsSend.append(self.env.now)
-
+                pending = sendBuffer[1][0].rigoletto_pending_transition
+                if isSat and pending is not None:
+                    if (pending["source_sat"], pending["next_sat"]) != (
+                        self.ID, destination[1].ID
+                    ):
+                        raise RuntimeError("Link ISL diverso dalla transizione prevista")
+                    pending["queue_wait_s"] = self.env.now - pending["enqueued_at"]
 
                 target = (
                     destination[1].ID
@@ -2569,6 +2646,7 @@ class DataBlock:
         self.size = BLOCK_SIZE  # size in bits
         self.destination = destination
         self.rigoletto_steps = 0
+        self.rigoletto_pending_transition = None
         self.rigoletto_timed_out = False
         self.rigoletto_hole_counter = 0
         self.custom_terminal_status = None
@@ -2985,7 +3063,6 @@ class Gateway:
         block.propLatency += propTime
 
         block.checkPoints.append(self.env.now)
-
         receivedDataBlocks.append(block)
         log_ddqn_timeline(
             self.earth,
@@ -7678,7 +7755,6 @@ def establishRemainingISLs(earth, g):
 
     return g
 
-
 def createGraph(earth, matching='Greedy'):
     '''
     Each satellite has two transceiver antennas that are connected to the closest satellite in east and west direction to a satellite
@@ -8018,6 +8094,67 @@ def getDirection_deprecated(satA, satB):
             return 3
         else:
             return 4
+
+def update_rigoletto_queue_features(agent, current_sat, earth):
+    """
+    funzione che associa ogni indicatore della congestione al relativo satellite candidato
+    """
+
+    candidate_coords = [
+        (agent.lat1, agent.lon1),
+        (agent.lat2, agent.lon2),
+        (agent.lat3, agent.lon3),
+    ]
+
+    buffers = (
+        current_sat.sendBufferSatsIntra
+        + current_sat.sendBufferSatsInter
+    )
+
+    queue_values = []
+
+    for lat, lon in candidate_coords:
+
+        #Slot vuoto
+        if lat < -189.0 and lon < -189.0:
+            queue_values.append(0.0)
+            continue
+
+        neighbor_id = agent.sat_by_coords.get(
+            (float(lat), float(lon))
+        )
+
+        if neighbor_id is None:
+            raise RuntimeError(
+                f"Candidato assente: {lat}, {lon}"
+            )
+
+        neighbor_sat = earth.rigoletto_original_sat_map[
+            neighbor_id
+        ]
+
+        #Ricerca del buffer
+        matching_buffers = [
+            buffer
+            for buffer in buffers
+            if str(buffer[2]) == str(neighbor_sat.ID)
+        ]
+
+        if len(matching_buffers) != 1:
+            raise RuntimeError(
+                f"Atteso un buffer ISL da {current_sat.ID} "
+                f"a {neighbor_sat.ID}; trovati {len(matching_buffers)}"
+            )
+
+        queue_length = len(matching_buffers[0][1])
+
+        queue_values.append(
+            float(getDeepSatScore(queue_length))
+        )
+
+    agent.q0, agent.q1, agent.q2 = queue_values
+
+    return queue_values
 
 
 def getDirection(satA, satB):
@@ -9282,7 +9419,6 @@ def RunSimulation(GTs, inputPath, outputPath, populationData, radioKM):
 
         earth1.outputPath = outputPath
 
-
         """
 
         INIZIALIZZAZIONE DELL'AMBIENTE RIGOLETTO:
@@ -9341,7 +9477,6 @@ def RunSimulation(GTs, inputPath, outputPath, populationData, radioKM):
                 missing = sorted(physical_ids - set(slot_ids))
 
                 for missing_id in missing:
-                    # Manteniamo i due slot intra-plane invariati.
                     # Completiamo soltanto uno slot inter-plane libero.
                     free_slot = next(
                         (i for i in (2, 3) if slots[i] is None),
@@ -9373,6 +9508,7 @@ def RunSimulation(GTs, inputPath, outputPath, populationData, radioKM):
                     unrepresented_links[sat.ID] = sorted(remaining)
 
                 # Allineamento geografico degli slot intra-plane (non modifica i link).
+                # Necessario perchè le direzioni RIGOLETTO sono diverse da quelle del simulatore
                 neighbor_n = slots[0]
                 neighbor_s = slots[1]
                 if neighbor_n is not None and neighbor_s is not None:
@@ -9383,16 +9519,15 @@ def RunSimulation(GTs, inputPath, outputPath, populationData, radioKM):
 
                 earth1.rigoletto_neighbors[sat.ID] = slots
 
-            for sat_id, missing in list(unrepresented_links.items())[:10]:
-                slots = [
-                    neighbor.ID if neighbor is not None else None
-                    for neighbor in earth1.rigoletto_neighbors[sat_id]
-                ]
+            if unrepresented_links:
+                raise RuntimeError(
+                    f"Collegamenti fisici MA-DRL non rappresentati "
+                    f"in RIGOLETTO: {unrepresented_links}"
+                )
 
             original_satellites = []
 
             for sat in satellites:
-
 
                 neighbors = earth1.rigoletto_neighbors[sat.ID]
                 directions = ("n", "s", "e", "w")
@@ -9449,7 +9584,7 @@ def RunSimulation(GTs, inputPath, outputPath, populationData, radioKM):
             ) 
 
             assert len(original_satellites) == 66
-            assert original_obs.shape == (10,)
+            assert original_obs.shape == (13,)
 
             earth1.rigoletto_original_template = original_env
 
@@ -9521,14 +9656,17 @@ def RunSimulation(GTs, inputPath, outputPath, populationData, radioKM):
                 pass
 
             # Generazione dei pacchetti
-
             generation_stop = env.timeout(
                 CUSTOM_GENERATION_WINDOW
             )
+            training_stop = env.event()
+            if RIGOLETTO_ONLINE_TRAINING and rigoletto_online_trainer is not None:
+                rigoletto_online_trainer.on_update_limit = training_stop.succeed
 
             env.run(until=env.any_of([
                 generation_stop,
-                earth1.custom_generation_cap
+                earth1.custom_generation_cap,
+                training_stop,
             ]))
 
             # Disabilita la generazione.
@@ -9556,7 +9694,7 @@ def RunSimulation(GTs, inputPath, outputPath, populationData, radioKM):
 
             custom_check_finished(earth1)
 
-            if not earth1.custom_all_finished.triggered:
+            if not earth1.custom_all_finished.triggered and not training_stop.triggered:
 
                 if env.now < CUSTOM_MAX_SIMULATION_TIME:
 
@@ -9567,7 +9705,8 @@ def RunSimulation(GTs, inputPath, outputPath, populationData, radioKM):
                     # Prosegue fino a quando tutti i DataBlock sono terminati oppure scade il limite.
                     env.run(until=env.any_of([
                         earth1.custom_all_finished,
-                        hard_stop
+                        hard_stop,
+                        training_stop,
                     ]))
 
     
@@ -9579,7 +9718,7 @@ def RunSimulation(GTs, inputPath, outputPath, populationData, radioKM):
                         custom_finalize(
                             block,
                             "GLOBAL_TIMEOUT",
-                            "SIMULATION_LIMIT"
+                            "TRAINING_UPDATE_LIMIT" if training_stop.triggered else "SIMULATION_LIMIT",
                         )
 
             from collections import Counter
@@ -9806,12 +9945,8 @@ if __name__ == '__main__':
             try:
                 if (
                     trainer.online_training_enabled
-                    and trainer.train_calls > 0
-                    and (
-                        trainer.last_checkpoint_path is None
-                        or trainer.train_calls
-                        % trainer.checkpoint_every != 0
-                    )
+                    and trainer.last_training_result is not None
+                    and trainer.last_checkpoint_train_calls != trainer.train_calls
                 ):
                     trainer._save_checkpoint_and_progress()
             finally:

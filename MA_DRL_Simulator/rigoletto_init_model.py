@@ -11,8 +11,7 @@ from RL4CC.algorithms.algorithm import Algorithm
 
 
 BASE_DIR = Path("/app")
-CHECKPOINT_DIR = BASE_DIR / "scratch_checkpoints" / "0"
-
+CHECKPOINT_DIR = BASE_DIR / "scratch_checkpoints_13d" / "0"
 with open(BASE_DIR / "env_config.json") as f:
     env_config = json.load(f)
 

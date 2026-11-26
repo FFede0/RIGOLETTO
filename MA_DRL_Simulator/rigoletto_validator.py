@@ -6,7 +6,7 @@ Classe che controlla la validità delle decisioni di rigoletto
 import math
 import numbers
 
-STATE_DIM = 10
+STATE_DIM = 13
 ACTION_COUNT = 3
 
 

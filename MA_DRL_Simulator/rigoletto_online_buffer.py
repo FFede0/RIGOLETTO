@@ -65,8 +65,6 @@ class RigolettoOnlineNStepBuffer:
         reward = float(reward)
         done = bool(done)
         truncated = bool(truncated)
-        if fail or timeout:
-            raise ValueError("FAIL/TIMEOUT non ancora gestiti") #DA MODIFICARE
 
         if not math.isfinite(reward):
             raise ValueError("Reward non valida")
@@ -128,6 +126,16 @@ class RigolettoOnlineNStepBuffer:
 
         self.emitted += len(ready)
         return ready
+
+    def discard_open_episode(self, block):
+        """
+        scarta gli episodi aperti in caso di anomalia (es. timeout)
+        """
+
+        block = str(block)
+        self.pending.pop(block, None)
+        self.last_next_state.pop(block, None)
+        self.closed.add(block)
 
     def statistics(self):
         open_pending = sum(len(q) for q in self.pending.values())

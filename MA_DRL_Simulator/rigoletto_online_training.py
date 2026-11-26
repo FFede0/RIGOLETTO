@@ -26,7 +26,10 @@ class RigolettoOnlineTrainer:
         "fail",
         "timeout",
         "truncated",
-        "finish"
+        "finish",
+        "selected_queue_score",
+        "reward_original",
+        "queue_penalty",
     )
 
     def __init__(self, seed=36):
@@ -50,8 +53,11 @@ class RigolettoOnlineTrainer:
         self.eligible_generated = 0     #numero degli n-step validi
         self.next_training_at = 128     #delta di esperienze per il prossimo training
         self.last_target_update_at = 0
+        self.max_train_calls = None
+        self.on_update_limit = None
         self.train_calls = 0    #numero di training riusciti
         self.checkpoint_every = 100     #frequenza di salvataggio del checkpoint
+        self.last_checkpoint_train_calls = None
         self.last_checkpoint_path = None    #ultimo checkpoint salvato
         self.invalid_dqn_actions = 0
         self.last_training_result = None    #risposta dell'ultimo training
@@ -99,7 +105,6 @@ class RigolettoOnlineTrainer:
                 observation,
                 explore=self.online_training_enabled
             )
-#DA MODIFICARE!!!!!!!!!!!!!
             if action not in valid_actions:
                 self.invalid_dqn_actions += 1
                 # Ripiego esplicito, da contabilizzare nei test.
@@ -112,7 +117,8 @@ class RigolettoOnlineTrainer:
     def record_transition(
         self, block_id, state, action, reward,
         next_state, terminated, truncated,
-        *, fail=False, timeout=False, output_path=None
+        *, fail=False, timeout=False, output_path=None,
+        selected_queue_score=None, reward_original=None, queue_penalty=0.0
     ):
 
         state = validate_state(state)
@@ -185,13 +191,17 @@ class RigolettoOnlineTrainer:
             "fail": int(bool(fail)),
             "timeout": int(bool(timeout)),
             "truncated": int(bool(truncated)),
-            "finish": finish
+            "finish": finish,
+            "selected_queue_score": selected_queue_score,
+            "reward_original": float(reward) if reward_original is None else reward_original,
+            "queue_penalty": queue_penalty,
         })
 
         self._csv_file.flush()
 
         if self.online_training_enabled:
             self._maybe_train(ready)
+
     """
     Configuro RL4CC per il training online
     """
@@ -229,6 +239,9 @@ class RigolettoOnlineTrainer:
             not exp["truncated"] for exp in ready
         )
 
+        if self.max_train_calls is not None and self.train_calls >= self.max_train_calls:
+            return
+
         if self.eligible_generated < self.next_training_at:
             return
 
@@ -264,8 +277,12 @@ class RigolettoOnlineTrainer:
         #dopo il primo update passo alla mod DQN
         self.mode = "dqn"
 
-        if self.train_calls % self.checkpoint_every == 0:
+        update_limit_reached = self.train_calls == self.max_train_calls
+        if self.train_calls % self.checkpoint_every == 0 or update_limit_reached:
             self._save_checkpoint_and_progress()
+
+        if update_limit_reached and self.on_update_limit is not None:
+            self.on_update_limit()
 
     def _save_checkpoint_and_progress(self):
         """
@@ -322,6 +339,7 @@ class RigolettoOnlineTrainer:
         )
 
         temp_path.replace(progress_path)
+        self.last_checkpoint_train_calls = self.train_calls
 
         print(
             f"RIGOLETTO CHECKPOINT | "
