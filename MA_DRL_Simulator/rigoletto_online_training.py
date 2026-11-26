@@ -45,7 +45,7 @@ class RigolettoOnlineTrainer:
         self.replay = deque(maxlen=3000)
         self.nstep_generated = 0
 
-        self.online_training_enabled = False #inizialmente false per tenere un training offline, da implementare in futuro il training online
+        self.online_training_enabled = False 
         self.client = None
         self.batch_size = 128       #esperienze per batch
         self.train_every = 128
@@ -96,7 +96,7 @@ class RigolettoOnlineTrainer:
         if self.mode == "random":
             return self.rng.choice(valid_actions)
 
-        #con la mod DQN mi baso sulla polici di RL4CC
+        #con la mod DQN mi baso sulla policy di RL4CC
         if self.mode == "dqn":
             if self.client is None:
                 raise RuntimeError("Client RL4CC non configurato")
@@ -107,8 +107,8 @@ class RigolettoOnlineTrainer:
             )
             if action not in valid_actions:
                 self.invalid_dqn_actions += 1
-                # Ripiego esplicito, da contabilizzare nei test.
-                return self.rng.choice(valid_actions)
+                # Ripiego esplicito, da contabilizzare nei test.  ---MECCANISMO DA RIVEDERE
+                #return self.rng.choice(valid_actions)
 
             return action
 
@@ -153,13 +153,13 @@ class RigolettoOnlineTrainer:
                 fieldnames=self.CSV_FIELDS
             )
             self._csv_writer.writeheader()
-
-        if terminated:
+            
+        if timeout:
+            finish = "TIMEOUT"
+        elif terminated:
             finish = "DONE"
         elif fail:
             finish = "FAIL"
-        elif timeout:
-            finish = "TIMEOUT"
         elif truncated:
             finish = "TRUNCATED"
         else:
@@ -297,6 +297,8 @@ class RigolettoOnlineTrainer:
         fase 1: impara a raggiungere il percorso
         fase 2: ottimizza il percorso, premiando i percorsi più corti
         fase 3: favorisce le decisioni che convergono su Dijkstra
+
+        In caso di alta congestione viene preferito un percorso più "vuoto" a uno più "corto", trattiamo nella rew le code come penalità
         """
 
         if self.train_calls >= 3900:

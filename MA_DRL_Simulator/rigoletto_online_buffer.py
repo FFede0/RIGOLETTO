@@ -120,7 +120,7 @@ class RigolettoOnlineNStepBuffer:
             #scarto transizioni che non generano una struttura completa
             self.discarded_truncated += len(queue)
             queue.clear()
-        #puliamo le code
+            #puliamo le code
             del self.pending[block]
             self.closed.add(block)
 

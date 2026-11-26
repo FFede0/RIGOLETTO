@@ -344,11 +344,27 @@ class SatEnvironment(BaseEnvironment):
                 "Sorgente e destinazione devono essere diverse"
             )
 
-        # Stessa struttura sat_by_id del reset originale.
-        self.sat_by_id = {
-            sat["id"]: sat
-            for sat in self.topology["satellites"]
-        }
+        if getattr(self, "_external_cached_topology", None) is not self.topology:
+
+            # Stessa struttura sat_by_id del reset originale.
+            self.sat_by_id = {
+                sat["id"]: sat
+                for sat in self.topology["satellites"]
+            }
+
+            self.sat_by_coords = {
+                (sat["lat"], sat["lon"]): sat_id
+                for sat_id, sat in self.sat_by_id.items()
+            }
+
+            # Cache condivisa delle distanze geodetiche
+            self._external_distance_cache = {}
+
+            # Manteniamo il calcolo del grafo previsto da RIGOLETTO.
+            self.G = self._build_graph()
+
+            self._external_cached_topology = self.topology
+            self._external_dijkstra_cache = {}
 
         if self.start_id not in self.sat_by_id:
             raise ValueError("Satellite sorgente non presente")
@@ -356,32 +372,37 @@ class SatEnvironment(BaseEnvironment):
         if self.end_id not in self.sat_by_id:
             raise ValueError("Satellite destinazione non presente")
 
-        self.sat_by_coords = {
-            (sat["lat"], sat["lon"]): sat_id
-            for sat_id, sat in self.sat_by_id.items()
-        }
-
         self.current_sat = self.start_id
-
-        # Manteniamo il calcolo del grafo previsto da RIGOLETTO.
-        self.G = self._build_graph()
 
         # Dijkstra calcolato sulla topologia ricevuta:
         # sostituisce il risultato precomputato nei JSON.
-        self.optimal_path = nx.dijkstra_path(
-            self.G,
-            self.start_id,
-            self.end_id,
-            weight="weight"
-        )
+        key = (self.start_id, self.end_id)
 
-        self.dijkstra_dist = nx.dijkstra_path_length(
-            self.G,
-            self.start_id,
-            self.end_id,
-            weight="weight"
-        )
+        if key not in self._external_dijkstra_cache:
+            optimal_path = nx.dijkstra_path(
+                self.G,
+                self.start_id,
+                self.end_id,
+                weight="weight"
+            )
 
+            dijkstra_dist = nx.dijkstra_path_length(
+                self.G,
+                self.start_id,
+                self.end_id,
+                weight="weight"
+            )
+
+            self._external_dijkstra_cache[key] = (
+                tuple(optimal_path),
+                dijkstra_dist
+            )
+
+        optimal_path, dijkstra_dist = self._external_dijkstra_cache[key]
+
+        #caching delle info potenzialmente ripetute
+        self.optimal_path = list(optimal_path)
+        self.dijkstra_dist = dijkstra_dist
         self.dijkstra_hop = len(self.optimal_path) - 1
 
         self.cur_lat = self.sat_by_id[self.current_sat]["lat"]
@@ -491,7 +512,7 @@ class SatEnvironment(BaseEnvironment):
         self.last_reward = reward
 
         terminated = (self.current_sat == self.end_id)
-        truncated = (self.current_time >= self.max_time)
+        truncated = (self.current_time >= self.max_time and not truncated)
         if terminated:
             print(" ooo episodio completato con successo ooo")
         if truncated and not terminated:
@@ -598,7 +619,37 @@ class SatEnvironment(BaseEnvironment):
                 #reward = 0 # imit learning forte
                 print(f"- Imitation learning - Step errato su sat:{self.current_sat}, reward: {reward}")
                 # Ricalcola il percorso ottimo dalla nuova posizione
-                self.optimal_path = nx.dijkstra_path(self.G, self.current_sat, self.end_id, weight='weight') # Commentare per usare dijsktra del flusso iniziale e non ricalcolare ogni volta
+                #self.optimal_path = nx.dijkstra_path(self.G, self.current_sat, self.end_id, weight='weight') # Commentare per usare dijsktra del flusso iniziale e non ricalcolare ogni volta
+                # Ricalcola il percorso ottimo dalla nuova posizione
+                
+                #riutilizziamo il calcolo precedentemente fatto, se esistente, riducendo l'utilizzo di risorse computazionali, altrimenti lo creo
+                if self.external_simulator:
+
+                    key = (self.current_sat, self.end_id) #recupero il percorso dalla sorgente e dalla destinazione
+
+                    if key not in self._external_dijkstra_cache: #se dijkstra non è presente lo calcolo
+                        distance, path = nx.single_source_dijkstra(
+                            self.G,
+                            self.current_sat,
+                            target=self.end_id,
+                            weight="weight"
+                        )
+
+                        self._external_dijkstra_cache[key] = (
+                            tuple(path),
+                            distance
+                        ) #salvo il percorso calcolato nella cache condivisa
+
+                    self.optimal_path = list(
+                        self._external_dijkstra_cache[key][0]
+                    )
+                else:
+                    self.optimal_path = nx.dijkstra_path(
+                        self.G,
+                        self.current_sat,
+                        self.end_id,
+                        weight="weight"
+                    )
                 #for el in self.optimal_path: # DEBUG percorso dijkstra
                 #    print("Path ottimale: ")
                 #    print(f"sat:{el} ")
@@ -681,12 +732,28 @@ class SatEnvironment(BaseEnvironment):
     def sat_distance(self, sat1, sat2):
         """
         Calcola la distanza in km tra due satelliti usando il modello WGS84 con geopy
-
+        - funzione originale rivisitata per poter rendere centralizzata un'operazione di calcolo onerosa tra più datablocks aventi stessa sorgente e stessa destinazione
         """
+
         coord1 = (sat1['lat'], sat1['lon'])
         coord2 = (sat2['lat'], sat2['lon'])
 
+        if self.external_simulator:
+
+            # Identifica la coppia di coordinate dei satelliti
+            key = (coord1, coord2)
+
+            # Calcola la distanza solamente se non è presente nella cache
+            if key not in self._external_distance_cache:
+                self._external_distance_cache[key] = geodesic(
+                    coord1, coord2
+                ).kilometers
+
+            return self._external_distance_cache[key]
+
+        # Mantiene il funzionamento originale di RIGOLETTO
         distance = geodesic(coord1, coord2).kilometers
+
         return distance
     #----------------------------------------------------IL PESO DEGLI ARCHI DEVE CONSIDERARE LA CONGESTIONE-----------------------------------------------------
     def _build_graph(self):

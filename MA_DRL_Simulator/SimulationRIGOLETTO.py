@@ -100,7 +100,7 @@ USE_RIGOLETTO_CONTROL = True
 RIGOLETTO_MAX_STEPS = 30
 
 # Configurazione custom --- genera n pacchetti per un determinato lasso di tempo, poi aspetta che giungano a destinazione (o in timeout)
-CUSTOM_MODE = True
+CUSTOM_MODE = False
 
 #Flag per il monitoraggio delle metriche del routing originale e per l'eventuale salvataggio in csv della timeline
 EVAL_ROUTING_METRICS = True
@@ -118,12 +118,13 @@ CUSTOM_LOG = "rigoletto_13d_penalty_resume905_target5000.jsonl" #salvataggio per
 RIGOLETTO_DIRECT_DESTINATION_TEST = True #equivalente di noPingPong ma per rigoletto
 RIGOLETTO_RECORD_TRANSITIONS = True #registrazione transizioni per training
 RIGOLETTO_RANDOM_COLLECTION = True #abilito l'inizializzazione con random policy
-RIGOLETTO_ONLINE_TRAINING = True
+RIGOLETTO_ONLINE_TRAINING = False
 RIGOLETTO_RESUME_DQN = True
 RIGOLETTO_QUEUE_WEIGHT = 0.05
-RIGOLETTO_TARGET_UPDATES = 5000
+RIGOLETTO_TARGET_UPDATES = None
+RIGOLETTO_EVAL_COMPLETED_UPDATES = 3258
 
-RIGOLETTO_CHECKPOINT_VERSION = "5000"
+RIGOLETTO_CHECKPOINT_VERSION = "5000" #serve a caricare un checkpoint locale per inizializzare da li e non con random policy
 
 RIGOLETTO_CHECKPOINT_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -164,7 +165,7 @@ if USE_RIGOLETTO_CONTROL and RIGOLETTO_RANDOM_COLLECTION:
                 os.path.dirname(os.path.abspath(__file__)),
                 "Results",
                 "online_checkpoints",
-                "progress_000905.json",
+                "progress_000700.json",
             )
             with open(progress_path, encoding="utf-8") as f:
                 progress = json.load(f)
@@ -250,7 +251,7 @@ min_rate= 10e3  # Minimum rate in kbps
 
 # Uplink Parameters
 balancedFlow=  True         # if set to true all the generated traffic at each GT is equal
-totalFlow   =13_000_000_000 # Total average flow per GT when the balanced traffc option is enabled. Malaga has 3*, LA has 3*, Nuuk/500
+totalFlow   =8_000_000_000 # Total average flow per GT when the balanced traffc option is enabled. Malaga has 3*, LA has 3*, Nuuk/500
 avUserLoad  = 8593 * 8      # average traffic usage per second in bits
 
 # Block
@@ -461,7 +462,7 @@ def record_rigoletto_packet_deadline(block):
     pending = block.rigoletto_pending_transition
     block.rigoletto_pending_transition = None
 
-    if not RIGOLETTO_ONLINE_TRAINING or rigoletto_online_trainer is None:
+    if rigoletto_online_trainer is None:
         return
 
     if pending is None:
@@ -563,8 +564,11 @@ def getBlockTransmissionStats(timeToSim, GTs, constellationType, earth):
             # Numero di decisioni registrate da RIGOLETTO.
             logical_steps = block.rigoletto_steps
 
+            # Numero di azioni non valide che non hanno generato uno spostamento fisico.
+            invalid_steps = agent.hole_counter
+
             if (
-                logical_steps != physical_hops
+                logical_steps != physical_hops + invalid_steps
                 or agent.step_counter != logical_steps
                 or logical_steps > RIGOLETTO_MAX_STEPS
             ):
@@ -573,9 +577,9 @@ def getBlockTransmissionStats(timeToSim, GTs, constellationType, earth):
                     f"blocco={block.ID} | "
                     f"step_logici={logical_steps} | "
                     f"step_ambiente={agent.step_counter} | "
-                    f"hop_fisici={physical_hops}"
+                    f"hop_fisici={physical_hops} | "
+                    f"azioni_non_valide={invalid_steps}"
                 )
-
 
     # save congestion test data
     # blockPath = f"./Results/Congestion_Test/{pathing} {float(pd.read_csv('inputRL.csv')['Test length'][0])}/"
@@ -2169,7 +2173,9 @@ class Satellite:
                 curriculum_updates = (
                     rigoletto_online_trainer.train_calls
                     if RIGOLETTO_ONLINE_TRAINING
-                    else 5700
+                    else RIGOLETTO_EVAL_COMPLETED_UPDATES
+                    if RIGOLETTO_RESUME_DQN
+                    else 0
                 )
                 #aggiornamento del curriculum per modificare l'ambiente durante la fase d'apprendimento
                 agent.update_online_curriculum(curriculum_updates)
@@ -2181,20 +2187,22 @@ class Satellite:
             )
 
             if RIGOLETTO_RANDOM_COLLECTION:
+                routing_failed = bool(truncated and not terminated)
+
                 transition = {
                     "block_id": block.ID,
                     "state": observation,
                     "action": int(action),
                     "reward": float(reward),
-                    "terminated": bool(terminated),
-                    "truncated": bool(truncated),
+                    "terminated": bool(terminated or routing_failed),
+                    "truncated": bool(truncated and not routing_failed),
+                    "fail": routing_failed,
                 }
 
                 if agent.current_sat == previous_id or (truncated and not terminated):
                     rigoletto_online_trainer.record_transition(
                         **transition,
-                        next_state=next_obs,
-                    )
+                        next_state=observation if routing_failed else next_obs,                    )
                 else:
                     transition["selected_queue_score"] = float(observation[10 + int(action)])
                     block.rigoletto_pending_transition = transition            # Registrazione delle transizioni RIGOLETTO per RL4CC.
