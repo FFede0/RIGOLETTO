@@ -100,7 +100,7 @@ USE_RIGOLETTO_CONTROL = True
 RIGOLETTO_MAX_STEPS = 30
 
 # Configurazione custom --- genera n pacchetti per un determinato lasso di tempo, poi aspetta che giungano a destinazione (o in timeout)
-CUSTOM_MODE = False
+CUSTOM_MODE = True
 
 #Flag per il monitoraggio delle metriche del routing originale e per l'eventuale salvataggio in csv della timeline
 EVAL_ROUTING_METRICS = True
@@ -109,9 +109,9 @@ EVAL_DDQN_TIMELINE = True
 EVAL_DDQN_RECONSTRUCT_TERMINAL = True
 
 CUSTOM_MAX_BLOCKS = 100_000
-CUSTOM_GENERATION_WINDOW = 10.0
+CUSTOM_GENERATION_WINDOW = 1.0
 CUSTOM_PACKET_TIMEOUT = 0.5
-CUSTOM_MAX_SIMULATION_TIME = 12.0
+CUSTOM_MAX_SIMULATION_TIME = 2.0
 CUSTOM_LOG = "rigoletto_13d_penalty_resume905_target5000.jsonl" #salvataggio periodico delle azioni loggate durante il routing
 
 
@@ -121,8 +121,8 @@ RIGOLETTO_RANDOM_COLLECTION = True #abilito l'inizializzazione con random policy
 RIGOLETTO_ONLINE_TRAINING = False
 RIGOLETTO_RESUME_DQN = True
 RIGOLETTO_QUEUE_WEIGHT = 0.05
-RIGOLETTO_TARGET_UPDATES = None
-RIGOLETTO_EVAL_COMPLETED_UPDATES = 3258
+RIGOLETTO_TARGET_UPDATES = 5000
+RIGOLETTO_EVAL_COMPLETED_UPDATES = 3513
 
 RIGOLETTO_CHECKPOINT_VERSION = "5000" #serve a caricare un checkpoint locale per inizializzare da li e non con random policy
 
@@ -165,7 +165,7 @@ if USE_RIGOLETTO_CONTROL and RIGOLETTO_RANDOM_COLLECTION:
                 os.path.dirname(os.path.abspath(__file__)),
                 "Results",
                 "online_checkpoints",
-                "progress_000700.json",
+                "progress_000100.json",
             )
             with open(progress_path, encoding="utf-8") as f:
                 progress = json.load(f)
@@ -251,7 +251,7 @@ min_rate= 10e3  # Minimum rate in kbps
 
 # Uplink Parameters
 balancedFlow=  True         # if set to true all the generated traffic at each GT is equal
-totalFlow   =8_000_000_000 # Total average flow per GT when the balanced traffc option is enabled. Malaga has 3*, LA has 3*, Nuuk/500
+totalFlow   =13_000_000_000 # Total average flow per GT when the balanced traffc option is enabled. Malaga has 3*, LA has 3*, Nuuk/500
 avUserLoad  = 8593 * 8      # average traffic usage per second in bits
 
 # Block
@@ -2025,9 +2025,7 @@ class Satellite:
 
         """
 
-        """
-        Regola NoPingPong
-        """
+        #Regola NoPingPong
         if self.linkedGT and block.destination.ID == self.linkedGT.ID:
 
             log_ddqn_timeline(
@@ -2043,7 +2041,6 @@ class Satellite:
             return 0
 
         if USE_RIGOLETTO_CONTROL:
-
             if not count_rigoletto_step:  #Spostamento dei satelliti ancora da implementare
                 raise RuntimeError(
                     "Ricalcolo dinamico RIGOLETTO non ancora integrato"
@@ -2207,35 +2204,31 @@ class Satellite:
                     transition["selected_queue_score"] = float(observation[10 + int(action)])
                     block.rigoletto_pending_transition = transition            # Registrazione delle transizioni RIGOLETTO per RL4CC.
             if RIGOLETTO_RECORD_TRANSITIONS and not RIGOLETTO_RANDOM_COLLECTION:
-                import json
-                from pathlib import Path
 
-                transition = {
-                    "block_id": str(block.ID),
-                    "timestep": int(agent.step_counter),
-                    "observation": np.asarray(
-                        observation, dtype=np.float32
-                    ).reshape(-1).tolist(),
-                    "action": int(action),
-                    "policy_action": int(policy_action),
-                    "reward": float(reward),
-                    "next_observation": np.asarray(
-                        next_obs, dtype=np.float32
-                    ).reshape(-1).tolist(),
-                    "terminated": bool(terminated),
-                    "truncated": bool(truncated),
-                    "action_overridden": int(action) != int(policy_action),
-                }
+                metrics = getattr(earth, "eval_metrics", None)
 
-                output = (
-                    Path(__file__).resolve().parent
-                    / "Results"
-                    / "rigoletto_transitions_13d.jsonl"
-                )
-                output.parent.mkdir(parents=True, exist_ok=True)
-
-                with output.open("a", encoding="utf-8") as f:
-                    f.write(json.dumps(transition, allow_nan=False) + "\n")
+                if metrics is not None:
+                    metrics.record_transition(
+                        block=str(block.ID),
+                        state=observation,
+                        next_state=next_obs,
+                        action=int(action),
+                        policy_action=int(policy_action),
+                        reward=float(reward),
+                        reward_original=float(reward),
+                        queue_penalty=0.0,
+                        done=int(bool(terminated)),
+                        truncated=int(bool(truncated)),
+                        fail=0,
+                        timeout=0,
+                        finish=(
+                            "DONE" if terminated
+                            else "TRUNCATED" if truncated
+                            else "CONTINUE"
+                        ),
+                        timestep=int(agent.step_counter),
+                        action_overridden=int(action) != int(policy_action)
+                    )
 
             # Sincronizziamo i contatori del DataBlock.
             block.rigoletto_steps = agent.step_counter
@@ -9427,14 +9420,14 @@ def RunSimulation(GTs, inputPath, outputPath, populationData, radioKM):
 
         earth1.outputPath = outputPath
 
-        """
 
-        INIZIALIZZAZIONE DELL'AMBIENTE RIGOLETTO:
-        - Traduce satelliti e collegamenti MA-DRL nella struttura dati accettata da SatEnvironment originale.
-        - Viene preparato un ambiente template, dal quale ogni DataBlock otterra' un proprio episodio indipendente.
-
-        """
         if USE_RIGOLETTO_CONTROL:
+            """
+            INIZIALIZZAZIONE DELL'AMBIENTE RIGOLETTO:
+            - Traduce satelliti e collegamenti MA-DRL nella struttura dati accettata da SatEnvironment originale.
+            - Viene preparato un ambiente template, dal quale ogni DataBlock otterra' un proprio episodio indipendente.
+
+            """
 
             satellites = [
                 sat
@@ -9486,6 +9479,7 @@ def RunSimulation(GTs, inputPath, outputPath, populationData, radioKM):
 
                 for missing_id in missing:
                     # Completiamo soltanto uno slot inter-plane libero.
+                    # Da rivedere - possibile incoerenza geografica
                     free_slot = next(
                         (i for i in (2, 3) if slots[i] is None),
                         None
@@ -9630,7 +9624,18 @@ def RunSimulation(GTs, inputPath, outputPath, populationData, radioKM):
                 controller=controller_name,
                 custom_mode=CUSTOM_MODE,
                 queue_interval=EVAL_QUEUE_SAMPLE_INTERVAL,
+                record_transitions=(
+                    USE_RIGOLETTO_CONTROL
+                    and RIGOLETTO_RECORD_TRANSITIONS
+                )
             )
+        if rigoletto_online_trainer is not None:
+            rigoletto_online_trainer.routing_metrics = (
+                getattr(earth1, "eval_metrics", None)
+                if RIGOLETTO_RECORD_TRANSITIONS
+                else None
+            )
+            
         startTime = time.time()
 
         # Logger delle transizioni
@@ -9950,12 +9955,9 @@ if __name__ == '__main__':
         if rigoletto_online_trainer is not None:
             trainer = rigoletto_online_trainer
 
-            try:
-                if (
-                    trainer.online_training_enabled
-                    and trainer.last_training_result is not None
-                    and trainer.last_checkpoint_train_calls != trainer.train_calls
-                ):
-                    trainer._save_checkpoint_and_progress()
-            finally:
-                trainer.close()
+            if (
+                trainer.online_training_enabled
+                and trainer.last_training_result is not None
+                and trainer.last_checkpoint_train_calls != trainer.train_calls
+            ):
+                trainer._save_checkpoint_and_progress()

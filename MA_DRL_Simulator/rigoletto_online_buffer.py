@@ -1,6 +1,5 @@
 from collections import deque
 import math
-from rigoletto_validator import validate_state, validate_action
 
 class RigolettoOnlineNStepBuffer:
     """
@@ -12,7 +11,7 @@ class RigolettoOnlineNStepBuffer:
 
         if n_step < 1 or not (0 < gamma <= 1):
             raise ValueError("Parametri n-step non validi")
-
+        self.next_episode_id = 0
         self.n_step = n_step
         self.gamma = gamma
         self.pending = {}
@@ -22,6 +21,7 @@ class RigolettoOnlineNStepBuffer:
         self.closed = set()
         self.emitted = 0
         self.discarded_truncated = 0
+        self.gamma_powers = [gamma ** k for k in range(n_step)]
 
     def _convert(self, block, window):
         """
@@ -49,19 +49,17 @@ class RigolettoOnlineNStepBuffer:
             "next_observation": last["next_state"],
             "terminated": last["done"],
             "truncated": last["truncated"],
+            "deadline_timeout": last["timeout"],
             "effective_n": len(window),
         }
 
-    def add(self, block, state, action, reward, next_state, *, done=False, truncated=False,fail=False, timeout=False):
+    def add(self, block, state, action, reward, next_state, *, done=False, truncated=False, timeout=False):
         """
         Riceve una transizione, le assegna all'episodio e aggiorna la coda
         dopodichè restituisce la lista delle esperienze n-step
         """
         #Conversione dei valori in strutture dati
         block = str(block)
-        state = validate_state(state)
-        next_state = validate_state(next_state)
-        action = validate_action(action)
         reward = float(reward)
         done = bool(done)
         truncated = bool(truncated)
@@ -81,7 +79,8 @@ class RigolettoOnlineNStepBuffer:
         #inizializzazione strutture del prossimo episodio (nuovo datablock)
         if block not in self.pending:
             self.pending[block] = deque()
-            self.episode_ids[block] = len(self.episode_ids)
+            self.episode_ids[block] = self.next_episode_id
+            self.next_episode_id += 1
             self.steps[block] = 0
 
         queue = self.pending[block]
@@ -95,6 +94,7 @@ class RigolettoOnlineNStepBuffer:
             "next_state": next_state,
             "done": done,
             "truncated": truncated,
+            "timeout": bool(timeout),
         })
 
         self.steps[block] += 1
@@ -104,24 +104,32 @@ class RigolettoOnlineNStepBuffer:
 
         # Genera una finestra non appena ci sono n passi.
         while len(queue) >= self.n_step:
-            ready.append(
-                self._convert(block, list(queue)[:self.n_step])
-            )
+            ready.append(self._convert(block,queue))
             queue.popleft()
 
         if done:
+            # Generiamo le esperienze residue dell'episodio terminale
             while queue:
-                ready.append(self._convert(block, list(queue)))
+                ready.append(self._convert(block, queue))
                 queue.popleft()
+
+            # Puliamo le strutture dati dell'episodio concluso
             del self.pending[block]
+            self.steps.pop(block, None)
+            self.last_next_state.pop(block, None)
+            self.episode_ids.pop(block, None)
             self.closed.add(block)
 
         elif truncated:
-            #scarto transizioni che non generano una struttura completa
+            # Scarto le transizioni che non generano una finestra completa
             self.discarded_truncated += len(queue)
             queue.clear()
-            #puliamo le code
+
+            # Puliamo le strutture dati dell'episodio troncato
             del self.pending[block]
+            self.steps.pop(block, None)
+            self.last_next_state.pop(block, None)
+            self.episode_ids.pop(block, None)
             self.closed.add(block)
 
         self.emitted += len(ready)
@@ -131,17 +139,9 @@ class RigolettoOnlineNStepBuffer:
         """
         scarta gli episodi aperti in caso di anomalia (es. timeout)
         """
-
         block = str(block)
         self.pending.pop(block, None)
         self.last_next_state.pop(block, None)
+        self.steps.pop(block, None)
+        self.episode_ids.pop(block, None)
         self.closed.add(block)
-
-    def statistics(self):
-        open_pending = sum(len(q) for q in self.pending.values())
-        return {
-            "experiences": self.emitted,
-            "discarded_truncated": self.discarded_truncated,
-            "open_pending": open_pending,
-            "skipped_total": self.discarded_truncated + open_pending,
-        }

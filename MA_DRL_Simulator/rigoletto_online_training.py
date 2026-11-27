@@ -1,49 +1,35 @@
-import random
-from collections import deque
-from rigoletto_online_buffer import RigolettoOnlineNStepBuffer
-from rigoletto_rl4cc_client import RigolettoRL4CCClient
-from rigoletto_validator import validate_state, validate_action
-import csv
-import json
-import math
-from pathlib import Path
-from datetime import datetime
 
 """
 decisore delle azioni da intraprendere.
 Parte da una random policy, registra le transizioni in csv,
 conserva le esperienze in un buffer condiviso e invia a RLCC il batch per il training.
 """
-class RigolettoOnlineTrainer:
-    #Tupla dei campi registrati
-    CSV_FIELDS = (
-        "block",
-        "action",
-        "state",
-        "next_state",
-        "reward",
-        "done",
-        "fail",
-        "timeout",
-        "truncated",
-        "finish",
-        "selected_queue_score",
-        "reward_original",
-        "queue_penalty",
-    )
 
+import random
+from collections import deque
+from rigoletto_online_buffer import RigolettoOnlineNStepBuffer
+from rigoletto_rl4cc_client import RigolettoRL4CCClient
+from rigoletto_validator import validate_state, validate_action
+import json
+import math
+from pathlib import Path
+from datetime import datetime
+
+class RigolettoOnlineTrainer:
+    
     def __init__(self, seed=36):
         self.rng = random.Random(seed)
         self.mode = "random" #definiamo la random policy
-        self._csv_file = None
-        self._csv_writer = None
+        self.routing_metrics = None
 
-        # Buffer n-step e replay per il futuro training online.
+        # Buffer per la generazione delle esperienze n-step e replay buffer per il campionamento durante il training.
         self.nstep_buffer = RigolettoOnlineNStepBuffer(
             n_step=7, gamma=0.99
         )
         self.replay = deque(maxlen=3000)
         self.nstep_generated = 0
+        self.deadline_examples_generated = 0
+        self.deadline_examples_sampled = 0
 
         self.online_training_enabled = False 
         self.client = None
@@ -51,29 +37,29 @@ class RigolettoOnlineTrainer:
         self.train_every = 128
         self.target_update_every = 500
         self.eligible_generated = 0     #numero degli n-step validi
-        self.next_training_at = 128     #delta di esperienze per il prossimo training
+        self.next_training_at = 128     #aggiunta totale di esperienze per il prossimo training
         self.last_target_update_at = 0
         self.max_train_calls = None
         self.on_update_limit = None
         self.train_calls = 0    #numero di training riusciti
         self.checkpoint_every = 100     #frequenza di salvataggio del checkpoint
         self.last_checkpoint_train_calls = None
-        self.last_checkpoint_path = None    #ultimo checkpoint salvato
         self.invalid_dqn_actions = 0
         self.last_training_result = None    #risposta dell'ultimo training
-    """
-    Funzione che mi permette di selezionare azioni valide, cioè che corrispondono
-    effettivamente a dei satelliti disponibili
-    """
+
     def get_valid_actions(self, observation):
+        """
+        Funzione che mi permette di selezionare azioni valide, cioè che corrispondono
+        effettivamente a dei satelliti disponibili
+        """
         observation = validate_state(observation)
         valid_actions = []
 
         for action in range(3):
             #individuo le coordinate dei 3 satelliti candidati
             idx = 2 + action * 2
-            lat = float(observation[idx])
-            lon = float(observation[idx + 1])
+            lat = observation[idx]
+            lon = observation[idx + 1]
 
             if lat < -189.0 and lon < -189.0:
                 continue
@@ -83,10 +69,11 @@ class RigolettoOnlineTrainer:
         return valid_actions
 
 
-    """
-    Seleziona l'azione in funzione alla modalità attiva
-    """
+
     def select_action(self, observation):
+        """
+        Seleziona l'azione in funzione alla modalità attiva
+        """
         valid_actions = self.get_valid_actions(observation)
 
         if not valid_actions:
@@ -107,8 +94,7 @@ class RigolettoOnlineTrainer:
             )
             if action not in valid_actions:
                 self.invalid_dqn_actions += 1
-                # Ripiego esplicito, da contabilizzare nei test.  ---MECCANISMO DA RIVEDERE
-                #return self.rng.choice(valid_actions)
+                
 
             return action
 
@@ -121,38 +107,19 @@ class RigolettoOnlineTrainer:
         selected_queue_score=None, reward_original=None, queue_penalty=0.0
     ):
 
+        """
+        Registra la transizione del DataBlock nel CSV, genera
+        le esperienze n-step e aggiorna il replay buffer.
+        Se il training online è abilitato, verifica la possibilità
+        di effettuare un aggiornamento della rete.
+        """
+
         state = validate_state(state)
         next_state = validate_state(next_state)
         action = validate_action(action)
 
         if not math.isfinite(float(reward)):
             raise ValueError("Reward non valida")
-
-        if self._csv_writer is None:
-            if output_path is None:
-                filename = (
-                    "rigoletto_online_10d_"
-                    + datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-                    + ".csv"
-                )
-                output_path = (
-                    Path(__file__).resolve().parent
-                    / "Results"
-                    / filename
-                )
-
-            self.csv_path = Path(output_path)
-            self.csv_path.parent.mkdir(parents=True, exist_ok=True)
-
-            self._csv_file = self.csv_path.open(
-                "x", newline="", encoding="utf-8-sig"
-            )
-
-            self._csv_writer = csv.DictWriter(
-                self._csv_file,
-                fieldnames=self.CSV_FIELDS
-            )
-            self._csv_writer.writeheader()
             
         if timeout:
             finish = "TIMEOUT"
@@ -174,37 +141,41 @@ class RigolettoOnlineTrainer:
             next_state=next_state,
             done=terminated,
             truncated=truncated,
-            fail=fail,
             timeout=timeout
         )
-
-        self.replay.extend(ready)
+        #Inseriamo nel replay solo le esperienze non troncate
+        self.replay.extend(
+            exp for exp in ready
+            if not exp["truncated"]
+        )        
         self.nstep_generated += len(ready)
-
-        self._csv_writer.writerow({
-            "block": str(block_id),
-            "action": int(action),
-            "state": json.dumps(state),
-            "next_state": json.dumps(next_state),
-            "reward": float(reward),
-            "done": int(bool(terminated)),
-            "fail": int(bool(fail)),
-            "timeout": int(bool(timeout)),
-            "truncated": int(bool(truncated)),
-            "finish": finish,
-            "selected_queue_score": selected_queue_score,
-            "reward_original": float(reward) if reward_original is None else reward_original,
-            "queue_penalty": queue_penalty,
-        })
-
-        self._csv_file.flush()
+        self.deadline_examples_generated += sum(exp["deadline_timeout"] for exp in ready)
+        
+        if self.routing_metrics is not None:
+            self.routing_metrics.record_transition(
+                block=str(block_id),
+                action=int(action),
+                state=state,
+                next_state=next_state,
+                reward=float(reward),
+                done=int(bool(terminated)),
+                fail=int(bool(fail)),
+                timeout=int(bool(timeout)),
+                truncated=int(bool(truncated)),
+                finish=finish,
+                selected_queue_score=selected_queue_score,
+                reward_original=(
+                    float(reward)
+                    if reward_original is None
+                    else reward_original
+                ),
+                queue_penalty=queue_penalty
+            )
 
         if self.online_training_enabled:
             self._maybe_train(ready)
 
-    """
-    Configuro RL4CC per il training online
-    """
+
     def enable_online_training(
         self,
         *,
@@ -214,7 +185,9 @@ class RigolettoOnlineTrainer:
         train_every=128,
         target_update_every=500
     ):
-
+        """
+        Configuro RL4CC per il training online
+        """
         if self.nstep_generated:
             raise RuntimeError(
                 "Attivare il training prima della raccolta dati"
@@ -234,7 +207,12 @@ class RigolettoOnlineTrainer:
         self.online_training_enabled = True
 
     def _maybe_train(self, ready):
-        # Le esperienze troncate sono  escluse.
+        """
+        Verifica le condizioni necessarie per il training,
+        campiona un batch dal replay buffer e richiede
+        l'aggiornamento della DQN a RL4CC.
+        """
+        # incremento il contatore delle esperienze non troncate
         self.eligible_generated += sum(
             not exp["truncated"] for exp in ready
         )
@@ -245,15 +223,11 @@ class RigolettoOnlineTrainer:
         if self.eligible_generated < self.next_training_at:
             return
 
-        eligible = [
-            exp for exp in self.replay
-            if not exp["truncated"]
-        ]
-
-        if len(eligible) < self.batch_size:
+        if len(self.replay) < self.batch_size:
             return
 
-        batch = self.rng.sample(eligible, self.batch_size)
+        # Estraggo casualmente le esperienze dal replay buffer
+        batch = self.rng.sample(list(self.replay), self.batch_size)
 
         update_target = (
             self.eligible_generated - self.last_target_update_at
@@ -268,6 +242,7 @@ class RigolettoOnlineTrainer:
 
         # Aggiorna i contatori solo dopo una risposta positiva.
         self.train_calls += 1
+        self.deadline_examples_sampled += sum(exp["deadline_timeout"] for exp in batch)
         self.last_training_result = result
         self.next_training_at += self.train_every
 
@@ -291,7 +266,6 @@ class RigolettoOnlineTrainer:
 
         checkpoint_path = self.client.save_checkpoint()
 
-        self.last_checkpoint_path = checkpoint_path
         """
         etichetta la fase del training per salvarla nel checkpoint:
         fase 1: impara a raggiungere il percorso
@@ -314,6 +288,8 @@ class RigolettoOnlineTrainer:
             "train_calls": self.train_calls,
             "eligible_generated": self.eligible_generated,
             "nstep_generated": self.nstep_generated,
+            "deadline_examples_generated": self.deadline_examples_generated,
+            "deadline_examples_sampled": self.deadline_examples_sampled,
             "next_training_at": self.next_training_at,
             "last_target_update_at": self.last_target_update_at,
             "curriculum_phase": curriculum_phase,

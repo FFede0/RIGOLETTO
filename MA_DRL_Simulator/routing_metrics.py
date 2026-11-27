@@ -37,11 +37,36 @@ class RoutingMetrics:
             "routing_anomalies.csv",
             ["time_s", "block_id", "reason", "definite_drop"],
         ),
+        "transitions": (
+            "routing_transitions.csv",
+            [
+                "time_s",
+                "controller",
+                "block",
+                "state_dim",
+                "state",
+                "action",
+                "reward",
+                "next_state",
+                "done",
+                "fail",
+                "timeout",
+                "truncated",
+                "finish",
+                "selected_queue_score",
+                "reward_original",
+                "queue_penalty",
+                "timestep",
+                "policy_action",
+                "action_overridden"
+            ],
+        ),
     }
 
     def __init__(
         self, env, output_folder, light_speed,
-        controller, custom_mode=False, queue_interval=0.01
+        controller, custom_mode=False, queue_interval=0.01,
+        record_transitions=False
     ):
         if queue_interval <= 0:
             raise ValueError("queue_interval must be positive")
@@ -67,6 +92,8 @@ class RoutingMetrics:
         os.makedirs(self.folder, exist_ok=True)
 
         for key, (filename, fields) in self.FILES.items():
+            if key == "transitions" and not record_transitions:
+                continue
             handle = open(
                 os.path.join(self.folder, filename),
                 "w",
@@ -88,6 +115,27 @@ class RoutingMetrics:
         if self.closed:
             raise RuntimeError("RoutingMetrics already closed")
         self.writers[key].writerow(data)
+
+    def record_transition(self, *, state, next_state, **data):
+
+        if "transitions" not in self.writers:
+            return
+
+        self._write(
+            "transitions",
+            time_s=float(self.env.now),
+            controller=self.controller,
+            state_dim=len(state),
+            state=json.dumps(
+                np.asarray(state).tolist(),
+                allow_nan=False
+            ),
+            next_state=json.dumps(
+                np.asarray(next_state).tolist(),
+                allow_nan=False
+            ),
+            **data
+        )
 
     def close(self):
         if not self.closed:
@@ -595,7 +643,12 @@ def identify_controller(
     )
 
 
-def start_routing_metrics(earth, env, output_path, gt_number, light_speed, controller, custom_mode, queue_interval=0.01):
+def start_routing_metrics(
+    earth, env, output_path, gt_number,
+    light_speed, controller, custom_mode,
+    queue_interval=0.01,
+    record_transitions=False
+):
 
     mode = "custom" if custom_mode else "native"
 
@@ -613,7 +666,8 @@ def start_routing_metrics(earth, env, output_path, gt_number, light_speed, contr
         light_speed,
         controller,
         custom_mode=custom_mode,
-        queue_interval=queue_interval
+        queue_interval=queue_interval,
+        record_transitions=record_transitions
     )
 
     earth.eval_metrics = metrics

@@ -1,14 +1,14 @@
+"""
+Componente intermediario tra RIGOLETTO e RL4CC.
+Permette di inoltrare e ricevere richieste HTTP dal server
+"""
+
 import json
 import urllib.request
 import urllib.error
 from rigoletto_validator import validate_state, validate_action
 
 class RigolettoRL4CCClient:
-    """
-    Componente intermediario tra RIGOLETTO e RL4CC.
-    Permette di inoltrare e ricevere richieste HTTP dal server
-    """
-
     def __init__(
         self,
         base_url="http://127.0.0.1:8001",
@@ -18,12 +18,13 @@ class RigolettoRL4CCClient:
         self.timeout = timeout
 
 
-    """
-    Richiede un'azione sulla base dello stato corrente
-    """
+    
     def get_action(self, observation, explore=True):
         observation = validate_state(observation)
-
+       
+        """
+        Richiede un'azione sulla base dello stato corrente
+        """
         payload = {
             "observation": {
                 "obs": observation
@@ -33,12 +34,11 @@ class RigolettoRL4CCClient:
             }
         }
 
-        request = urllib.request.Request(
-            self.base_url + "/action",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST"
+        result = self._post(
+            "/action", payload, self.timeout
         )
+
+        return validate_action(result)
 
         try:
             with urllib.request.urlopen(
@@ -61,25 +61,45 @@ class RigolettoRL4CCClient:
 
         return validate_action(result)
 
-    """
-    funzione che organizza i dati per l'inoltro al server
-    """
+    def _post(self, endpoint, payload, timeout):
+        request = urllib.request.Request(
+            self.base_url + endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST"
+        )
+
+        try:
+            with urllib.request.urlopen(
+                request, timeout=timeout
+            ) as response:
+                return json.load(response)
+
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(
+                "utf-8", errors="replace"
+            )
+            raise RuntimeError(
+                f"RL4CC {endpoint} HTTP {exc.code}: {detail}"
+            ) from exc
+
+        except urllib.error.URLError as exc:
+            raise ConnectionError(
+                f"RL4CC non raggiungibile: {exc}"
+            ) from exc
+
     def build_train_payload(
         self, experiences, *, gradient_steps=1,
         update_target=False
     ):
+        """
+        funzione che organizza i dati per l'inoltro al server
+        """
         if not experiences:
             raise ValueError("Batch di training vuoto")
 
         if gradient_steps < 1:
             raise ValueError("gradient_steps non valido")
-
-        for exp in experiences:
-            validate_state(exp["observation"])
-            validate_state(exp["next_observation"])
-            validate_action(exp["action"])
-            if (exp["effective_n"] < 7 and not exp["terminated"]):
-                raise ValueError("Finestra n-step incompleta non terminale")
 
         return {
             "observations": [
@@ -111,25 +131,31 @@ class RigolettoRL4CCClient:
         }
 
 
-    """
-    Funzione che richiede l'aggiornamento dei pesi al server, sulla base delle esperienze selezionate nel minibatch
-    """
+
     def train_batch(
         self, experiences, *, gradient_steps=1,
         update_target=False
     ):
+        """
+        Funzione che richiede l'aggiornamento dei pesi al server, sulla base delle esperienze selezionate nel minibatch
+        """
         payload = self.build_train_payload(
             experiences,
             gradient_steps=gradient_steps,
             update_target=update_target
         )
 
-        request = urllib.request.Request(
-            self.base_url + "/train",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST"
+        result = self._post(
+            "/train", payload, max(self.timeout, 180)
         )
+
+        # Verifico che RL4CC confermi il completamento del training.
+        if not isinstance(result, dict) or result.get("status") != "Training completed.":
+            raise RuntimeError(
+                f"Risposta training inattesa: {result}"
+            )
+
+        return result
         try:
             with urllib.request.urlopen(
                 request, timeout=max(self.timeout, 180)
@@ -162,30 +188,9 @@ class RigolettoRL4CCClient:
 
         payload = {"manual": False}
 
-        request = urllib.request.Request(
-            self.base_url + "/checkpoint",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST"
+        result = self._post(
+            "/checkpoint", payload, max(self.timeout, 180)
         )
-        try:
-            with urllib.request.urlopen(
-                request, timeout=max(self.timeout, 180)
-            ) as response:
-                result = json.load(response)
-
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(
-                "utf-8", errors="replace"
-            )
-            raise RuntimeError(
-                f"RL4CC checkpoint HTTP {exc.code}: {detail}"
-            ) from exc
-
-        except urllib.error.URLError as exc:
-            raise ConnectionError(
-                f"RL4CC non raggiungibile: {exc}"
-            ) from exc
 
         if not isinstance(result, dict) or not result.get("checkpoint_path"):
             raise RuntimeError(

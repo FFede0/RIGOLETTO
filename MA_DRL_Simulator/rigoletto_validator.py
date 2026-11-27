@@ -1,4 +1,3 @@
-
 """
 Classe che controlla la validità delle decisioni di rigoletto
 """
